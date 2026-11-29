@@ -49,14 +49,14 @@
   <!-- App -->
   <div id="app" class="hidden-section flex-1 flex flex-col">
     <header class="topbar">
-      <div class="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
-        <div class="flex items-center gap-2.5 min-w-0">
+      <div class="max-w-3xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+        <button type="button" data-go-home class="flex items-center gap-2.5 min-w-0 text-left" aria-label="Home: all components">
           <img src="assets/logo.png" alt="" class="h-9 w-9 shrink-0">
           <div class="min-w-0 leading-tight">
             <div class="font-semibold text-slate-900 truncate"><span class="sm:hidden">RC Store</span><span class="hidden sm:inline">Robotics Club Store</span></div>
             <div class="hidden sm:block text-xs text-slate-500">11th Committee</div>
           </div>
-        </div>
+        </button>
         <div class="flex items-center gap-1 shrink-0">
           <div class="relative">
             <button id="export-btn" class="topbar-btn" aria-haspopup="true" aria-expanded="false">
@@ -75,111 +75,94 @@
 
     <div id="conn-banner" class="hidden-section bg-amber-50 border-b border-amber-200 text-amber-900 text-sm px-4 py-2 text-center" role="status"></div>
 
-    <main class="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-8 space-y-4 sm:space-y-6">
-      <div class="grid grid-cols-3 gap-2 sm:gap-4">
-        <div class="stat"><span class="stat-label">Components</span><span id="stat-components" class="stat-value">–</span></div>
-        <div class="stat"><span class="stat-label">Available</span><span id="stat-available" class="stat-value">–</span></div>
-        <div class="stat"><span class="stat-label">On loan</span><span id="stat-loaned" class="stat-value">–</span></div>
-      </div>
+    <main class="flex-1 max-w-3xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-8">
 
-      <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
-        <div class="seg grid grid-cols-3 md:inline-flex" role="tablist">
-          <button class="view-tab" data-view="stock" role="tab">Stock</button>
-          <button class="view-tab" data-view="logs" role="tab">Loans</button>
-          <button class="view-tab" data-view="bin" role="tab">Bin <span id="bin-count" class="bin-count hidden-section"></span></button>
+      <!-- Home: the list of components -->
+      <section id="screen-home" class="screen">
+        <div class="flex flex-col sm:flex-row gap-2 mb-4">
+          <input id="search" type="search" class="field field-lg flex-1" placeholder="Search a component or a person" aria-label="Search">
+          <button id="open-add" class="btn btn-primary btn-lg write-only">+ Add component</button>
         </div>
-        <div class="flex flex-col sm:flex-row gap-2">
-          <input id="search" type="search" class="field sm:w-64" placeholder="Search" aria-label="Search">
-          <div class="grid grid-cols-2 sm:flex gap-2 write-only">
-            <button id="open-add" class="btn btn-primary">Add stock</button>
-            <button id="open-issue" class="btn btn-secondary">Issue</button>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Components</h2>
+            <span id="home-summary" class="text-sm text-slate-500"></span>
           </div>
+          <p class="hint-line">Tap a component to see who has it.</p>
+          <ul id="comp-list" class="list"></ul>
+          <p id="comp-empty" class="empty-state hidden-section"></p>
         </div>
-      </div>
 
-      <section id="view-stock" class="panel">
-        <div class="panel-head">
-          <h2 class="panel-title">Stock</h2>
+        <div id="people-panel" class="panel mt-4 hidden-section">
+          <div class="panel-head"><h2 class="panel-title">People</h2></div>
+          <ul id="people-list" class="list"></ul>
         </div>
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Component</th>
-              <th>Added</th>
-              <th class="text-right">Total</th>
-              <th class="text-right">Available</th>
-              <th class="text-right">On loan</th>
-              <th class="write-only"><span class="sr-only">Actions</span></th>
-            </tr>
-          </thead>
-          <tbody id="stock-body"></tbody>
-        </table>
-        <p id="stock-empty" class="empty-state hidden-section"></p>
+
+        <div class="mt-5 text-center">
+          <button id="open-bin" class="link-btn">Bin <span id="bin-count" class="bin-count hidden-section"></span></button>
+        </div>
       </section>
 
-      <section id="view-logs" class="panel hidden-section">
-        <div class="panel-head">
-          <h2 class="panel-title">Loans</h2>
-          <div class="seg">
-            <button class="filter-tab" data-filter="all">All</button>
-            <button class="filter-tab" data-filter="active">On loan</button>
-            <button class="filter-tab" data-filter="returned">Returned</button>
+      <!-- One component -->
+      <section id="screen-component" class="screen hidden-section">
+        <button class="back-btn" data-go-home>&larr; All components</button>
+        <div class="panel">
+          <h2 id="c-name" class="text-3xl font-bold text-slate-900 tracking-tight break-words"></h2>
+          <p id="c-added" class="text-sm text-slate-500 mt-1"></p>
+
+          <div class="grid grid-cols-3 gap-2 sm:gap-3 mt-5">
+            <div class="stat"><span class="stat-label">Total</span><span id="c-total" class="stat-value"></span></div>
+            <div class="stat stat-ok"><span class="stat-label">In store</span><span id="c-available" class="stat-value"></span></div>
+            <div class="stat stat-out"><span class="stat-label">Taken</span><span id="c-loaned" class="stat-value"></span></div>
           </div>
+
+          <div class="grid grid-cols-2 gap-2 mt-4 write-only">
+            <button id="c-lend" class="btn btn-primary btn-lg">Lend</button>
+            <button id="c-add" class="btn btn-secondary btn-lg">Add more</button>
+          </div>
+          <p id="c-none-left" class="field-hint text-red-700 hidden-section">None left in the store. It can be lent again once someone returns it.</p>
         </div>
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Issued</th>
-              <th>Borrower</th>
-              <th>Component</th>
-              <th class="text-right">Units</th>
-              <th>Status</th>
-              <th class="write-only"><span class="sr-only">Actions</span></th>
-            </tr>
-          </thead>
-          <tbody id="logs-body"></tbody>
-        </table>
-        <p id="logs-empty" class="empty-state hidden-section"></p>
+
+        <div class="panel mt-4">
+          <h3 class="section-title">Who has it now <span id="c-out-count" class="count"></span></h3>
+          <ul id="c-out-list" class="list"></ul>
+          <p id="c-out-empty" class="empty-state empty-sm hidden-section">Nobody. All units are in the store.</p>
+        </div>
+
+        <div class="panel mt-4">
+          <h3 class="section-title">Returned <span id="c-ret-count" class="count"></span></h3>
+          <ul id="c-ret-list" class="list"></ul>
+          <p id="c-ret-empty" class="empty-state empty-sm hidden-section">Nothing returned yet.</p>
+        </div>
+
+        <div class="panel mt-4">
+          <h3 class="section-title">Stock added</h3>
+          <ul id="c-stock-list" class="list"></ul>
+        </div>
+
+        <div class="flex flex-wrap justify-center gap-2 mt-5 write-only">
+          <button id="c-bin" class="act act-bin">Move to bin</button>
+          <button id="c-delete" class="act act-delete">Delete permanently</button>
+        </div>
       </section>
 
-      <section id="view-bin" class="panel hidden-section">
-        <div class="panel-head">
-          <h2 class="panel-title">Bin</h2>
+      <!-- Bin -->
+      <section id="screen-bin" class="screen hidden-section">
+        <button class="back-btn" data-go-home>&larr; All components</button>
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">Bin</h2></div>
+          <p class="text-sm text-slate-600 mb-5">Things in the bin can be put back. They are deleted for good after 60 days.</p>
+          <h3 class="section-title">Components</h3>
+          <ul id="bin-comp-list" class="list mb-6"></ul>
+          <p id="bin-comp-empty" class="empty-state empty-sm hidden-section">No components in the bin.</p>
+          <h3 class="section-title">Loans</h3>
+          <ul id="bin-loan-list" class="list"></ul>
+          <p id="bin-loan-empty" class="empty-state empty-sm hidden-section">No loans in the bin.</p>
         </div>
-        <p class="text-sm text-slate-600 mb-6">Items in the bin can be restored. They are deleted permanently after 60 days.</p>
-
-        <h3 class="sub-title">Components</h3>
-        <table class="data-table mb-8">
-          <thead>
-            <tr>
-              <th>Component</th>
-              <th class="text-right">Total</th>
-              <th>Moved to bin</th>
-              <th class="write-only"><span class="sr-only">Actions</span></th>
-            </tr>
-          </thead>
-          <tbody id="bin-components-body"></tbody>
-        </table>
-        <p id="bin-components-empty" class="empty-state hidden-section">No components in the bin.</p>
-
-        <h3 class="sub-title">Loan records</h3>
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Issued</th>
-              <th>Borrower</th>
-              <th>Component</th>
-              <th class="text-right">Units</th>
-              <th>Moved to bin</th>
-              <th class="write-only"><span class="sr-only">Actions</span></th>
-            </tr>
-          </thead>
-          <tbody id="bin-issues-body"></tbody>
-        </table>
-        <p id="bin-issues-empty" class="empty-state hidden-section">No loan records in the bin.</p>
       </section>
 
-      <p id="last-sync" class="text-xs text-slate-400 text-right num"></p>
+      <p id="last-sync" class="text-xs text-slate-400 text-right num mt-4"></p>
     </main>
   </div>
 
@@ -187,18 +170,18 @@
   <div id="modal-add" class="modal hidden-section" role="dialog" aria-modal="true" aria-labelledby="modal-add-title">
     <div class="modal-card">
       <div class="modal-head">
-        <h3 id="modal-add-title" class="modal-title">Add stock</h3>
+        <h3 id="modal-add-title" class="modal-title">Add component</h3>
         <button type="button" class="modal-close" data-close aria-label="Close">&times;</button>
       </div>
       <form id="form-add" class="space-y-4" novalidate>
-        <div>
-          <label for="add-name" class="field-label">Component</label>
+        <div id="add-name-block">
+          <label for="add-name" class="field-label">Component name</label>
           <input id="add-name" type="text" list="component-names" maxlength="120" required autocomplete="off" class="field" placeholder="e.g. L298N Motor Driver">
           <datalist id="component-names"></datalist>
           <p id="add-name-hint" class="field-hint"></p>
         </div>
         <div>
-          <label for="add-units" class="field-label">Units</label>
+          <label for="add-units" class="field-label">How many?</label>
           <input id="add-units" type="number" inputmode="numeric" min="1" max="100000" step="1" required class="field num">
         </div>
         <div class="date-field" data-date-field="add">
@@ -219,48 +202,66 @@
     </div>
   </div>
 
-  <!-- Issue -->
+  <!-- Lend -->
   <div id="modal-issue" class="modal hidden-section" role="dialog" aria-modal="true" aria-labelledby="modal-issue-title">
     <div class="modal-card">
       <div class="modal-head">
-        <h3 id="modal-issue-title" class="modal-title">Issue a component</h3>
+        <h3 id="modal-issue-title" class="modal-title">Lend</h3>
         <button type="button" class="modal-close" data-close aria-label="Close">&times;</button>
       </div>
       <form id="form-issue" class="space-y-4" novalidate>
         <div>
-          <label for="issue-component" class="field-label">Component</label>
-          <select id="issue-component" required class="field"></select>
-          <p id="issue-none" class="field-hint text-red-700 hidden-section">Nothing is available to issue right now.</p>
-        </div>
-        <div>
-          <label for="issue-units" class="field-label">Units</label>
+          <label for="issue-units" class="field-label">How many?</label>
           <input id="issue-units" type="number" inputmode="numeric" min="1" step="1" value="1" required class="field num">
           <p id="issue-units-hint" class="field-hint"></p>
         </div>
         <div>
-          <label for="issue-name" class="field-label">Borrower's name</label>
+          <label for="issue-name" class="field-label">Taken by (full name)</label>
           <input id="issue-name" type="text" maxlength="120" required autocomplete="off" class="field" placeholder="Full name">
         </div>
         <div>
-          <label for="issue-roll" class="field-label">Roll number</label>
+          <label for="issue-roll" class="field-label">Their roll number</label>
           <input id="issue-roll" type="text" maxlength="30" required autocomplete="off" autocapitalize="characters" spellcheck="false" class="field" placeholder="080bei013">
           <p id="issue-roll-hint" class="field-hint text-amber-700"></p>
         </div>
+        <div>
+          <label for="issue-lender" class="field-label">Given by (your name)</label>
+          <input id="issue-lender" type="text" list="lender-names" maxlength="120" required autocomplete="off" class="field" placeholder="Club member handing it out">
+          <datalist id="lender-names"></datalist>
+        </div>
         <div class="date-field" data-date-field="issue">
-          <span class="field-label">Date issued</span>
+          <span class="field-label">Date</span>
           <div class="flex gap-2">
             <button type="button" class="date-mode" data-mode="today">Today</button>
             <button type="button" class="date-mode" data-mode="custom">Other date</button>
           </div>
-          <input type="date" class="field mt-2 hidden-section" aria-label="Date issued">
+          <input type="date" class="field mt-2 hidden-section" aria-label="Date lent">
           <p class="field-hint date-preview"></p>
         </div>
         <p class="form-error hidden-section" role="alert"></p>
         <div class="modal-actions">
           <button type="button" class="btn btn-secondary" data-close>Cancel</button>
-          <button type="submit" class="btn btn-primary">Issue</button>
+          <button type="submit" class="btn btn-primary">Lend</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- One loan -->
+  <div id="modal-loan" class="modal hidden-section" role="dialog" aria-modal="true" aria-labelledby="modal-loan-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-loan-title" class="modal-title">Loan details</h3>
+        <button type="button" class="modal-close" data-close aria-label="Close">&times;</button>
+      </div>
+      <dl id="loan-details" class="details"></dl>
+      <div class="mt-5 space-y-2 write-only">
+        <button id="loan-return" class="btn btn-primary btn-lg w-full">Mark returned</button>
+        <div class="flex justify-center gap-2">
+          <button id="loan-bin" class="act act-bin">Move to bin</button>
+          <button id="loan-delete" class="act act-delete">Delete permanently</button>
+        </div>
+      </div>
     </div>
   </div>
 

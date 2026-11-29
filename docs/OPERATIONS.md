@@ -71,7 +71,7 @@ python3 -m http.server 8765           # open http://localhost:8765
 | Change the database (new field etc.) | Add `supabase/migrations/000N_name.sql` (copy the pattern: `begin; … insert into public.app_migrations … commit;`), run `scripts/migrate.sh`. Also update `scripts/backup.sh` CSV queries if the field should appear in the readable exports. |
 | Check the database is awake | `scripts/keepalive.sh` |
 | Run a backup by hand | GitHub → Actions → *Nightly backup* → **Run workflow**. Or locally: `scripts/backup.sh` (needs `pg_dump` 17). |
-| Check everything works | `python3 tests/api_test.py` (database rules, 36 checks) and `tests/e2e.cjs` (full browser test, see header of the file). Both clean up after themselves. |
+| Check everything works | `python3 tests/api_test.py` (database rules, 36 checks) and `node tests/e2e.cjs` (full browser test, needs Playwright, see header of the file; no web server needed). Both use their own `__test__` components and remove only those afterwards. |
 | Recover a permanently-deleted row | It's in `audit_log` (`old_row` column) in Supabase → Table editor, and in the backups. |
 
 ## GitHub secrets (main repo → Settings → Secrets and variables → Actions)

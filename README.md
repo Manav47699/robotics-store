@@ -4,8 +4,9 @@ Inventory and issue ledger for the 11th Committee Robotics Club store.
 
 **Live:** https://robotics-store-management.vercel.app
 
-- **Stock**: every component with total, available and on-loan units
-- **Loans**: who borrowed what (name, roll number, date) and when it came back
+- **Components**: the home screen is a plain list of component names. Tap one to see its total, how many are in the store and how many are taken.
+- **Who has it**: each component's page lists who has it now and who returned it. Tap a loan for the full details: who took it (name, roll number), who gave it, and when.
+- **Lend / Mark returned / Add more**: big buttons on the component's page. Search by a person's name or roll number to see what they have borrowed.
 - **Bin**: removed items, restorable for 60 days, then deleted automatically
 - Changes show up on every open device instantly. Excel/JSON export from the header.
 

@@ -8,7 +8,6 @@
 
   const cfg = window.ROBOSTORE_CONFIG;
   const CACHE_KEY = 'robostore-cache-v1';
-  const VIEW_KEY = 'robostore-view';
   const PAGE = 1000; // PostgREST returns at most 1000 rows per request
 
   if (!window.supabase || !cfg) {
@@ -25,9 +24,9 @@
   const state = {
     components: [],   // rows of component_stock
     issues: [],       // rows of issues
-    view: readPref(VIEW_KEY, 'stock'),
-    logFilter: 'all',
+    stock: [],        // rows of stock_entries (each time stock was added)
     search: '',
+    fresh: false,     // true once data has come from the server (not just the offline cache)
     online: true,     // false => showing cached data, writes disabled
     lastSync: null,
     session: null,
@@ -55,6 +54,15 @@
       node.append(c instanceof Node ? c : document.createTextNode(String(c)));
     }
     return node;
+  }
+
+  /** Unique id per form submit (randomUUID needs https; fall back to getRandomValues). */
+  function newRequestId() {
+    if (crypto.randomUUID) return crypto.randomUUID();
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
   }
 
   function readPref(key, fallback) {
@@ -124,18 +132,25 @@
     if (loading) { reloadAgain = true; return loading; }
     loading = (async () => {
       try {
-        const [components, issues] = await Promise.all([
+        const [components, issues, stock] = await Promise.all([
           fetchAll(() => sb.from('component_stock').select('*').order('name').order('id')),
           fetchAll(() => sb.from('issues')
-            .select('id, component_id, units, borrower_name, roll_number, issued_on, returned_on, binned_at, created_at')
+            .select('id, component_id, units, borrower_name, roll_number, lent_by, issued_on, returned_on, binned_at, created_at')
             .order('issued_on', { ascending: false }).order('id', { ascending: false })),
+          fetchAll(() => sb.from('stock_entries')
+            .select('id, component_id, units, added_on, created_at')
+            .order('added_on', { ascending: false }).order('id', { ascending: false })),
         ]);
+        if (!state.session) return; // logged out while this was loading: keep nothing
         state.components = components;
         state.issues = issues;
+        state.stock = stock;
+        state.fresh = true;
         state.lastSync = new Date();
         setOnline(true);
         saveCache();
       } catch (e) {
+        if (!state.session) return;
         if (!isNetworkError(e) && /JWT|PGRST30/i.test(String(e.message) + (e.code || ''))) {
           toast('Your session expired. Please log in again.', 'error');
           await sb.auth.signOut();
@@ -144,7 +159,7 @@
         if (!restoreCache()) toast(errMsg(e), 'error');
         setOnline(false);
       } finally {
-        render();
+        if (state.session) render();
       }
     })();
     try { await loading; } finally {
@@ -160,7 +175,7 @@
   }
 
   function saveCache() {
-    writePref(CACHE_KEY, JSON.stringify({ at: state.lastSync.toISOString(), components: state.components, issues: state.issues }));
+    writePref(CACHE_KEY, JSON.stringify({ at: state.lastSync.toISOString(), components: state.components, issues: state.issues, stock: state.stock }));
   }
   function restoreCache() {
     try {
@@ -168,6 +183,7 @@
       if (!c) return false;
       state.components = c.components || [];
       state.issues = c.issues || [];
+      state.stock = c.stock || [];
       state.lastSync = new Date(c.at);
       return true;
     } catch { return false; }
@@ -234,6 +250,8 @@
     clearCache();
     state.components = [];
     state.issues = [];
+    state.stock = [];
+    state.fresh = false;
     closeAllModals();
     showScreen('login');
     $('#password').value = '';
@@ -291,166 +309,235 @@
     leaveApp();
   });
 
+  // ─────────────────────────── Screens (URL hash) ───────────────────────────
+  //   ''        home: list of components
+  //   #c/<id>   one component: numbers, who has it, history
+  //   #bin      the bin
+  function parseRoute() {
+    const m = location.hash.match(/^#c\/(\d+)$/);
+    if (m) return { name: 'component', id: Number(m[1]) };
+    if (location.hash === '#bin') return { name: 'bin' };
+    return { name: 'home' };
+  }
+  function go(hash) {
+    if ((location.hash || '#') === hash) { render(); return; }
+    location.hash = hash;
+  }
+  window.addEventListener('hashchange', () => {
+    for (const m of $$('.modal')) show(m, false);
+    document.body.classList.remove('overflow-hidden');
+    render();
+    window.scrollTo(0, 0);
+  });
+  for (const b of $$('[data-go-home]')) b.addEventListener('click', () => go('#'));
+  $('#open-bin').addEventListener('click', () => go('#bin'));
+
+  const currentComponent = () => {
+    const r = parseRoute();
+    return r.name === 'component' ? state.components.find((c) => c.id === r.id && !c.binned_at) : null;
+  };
+
   // ─────────────────────────── Rendering ───────────────────────────
   const componentById = () => new Map(state.components.map((c) => [c.id, c]));
   const matches = (q, ...fields) => !q || fields.some((f) => String(f || '').toLowerCase().includes(q));
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const chevron = () => el('span', { class: 'row-chevron', 'aria-hidden': 'true', text: '›' });
+
+  function daysSince(dateStr) {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const now = new Date();
+    return Math.max(0, Math.round((Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - Date.UTC(y, m - 1, d)) / 86400000));
+  }
 
   function render() {
-    const q = state.search.trim().toLowerCase();
+    const route = parseRoute();
     const byId = componentById();
     const active = state.components.filter((c) => !c.binned_at);
-    const binnedComponents = state.components.filter((c) => c.binned_at);
-    const liveIssues = state.issues.filter((i) => !i.binned_at);
-    const binnedIssues = state.issues.filter((i) => i.binned_at);
-
-    // Summary
-    $('#stat-components').textContent = active.length;
-    $('#stat-available').textContent = active.reduce((s, c) => s + c.available_units, 0);
-    $('#stat-loaned').textContent = active.reduce((s, c) => s + c.loaned_units, 0);
-    const binTotal = binnedComponents.length + binnedIssues.length;
+    const binTotal = state.components.filter((c) => c.binned_at).length + state.issues.filter((i) => i.binned_at).length;
     $('#bin-count').textContent = binTotal;
     show($('#bin-count'), binTotal > 0);
 
-    // Tabs
-    for (const t of $$('.view-tab')) t.classList.toggle('active', t.dataset.view === state.view);
-    for (const t of $$('.filter-tab')) t.classList.toggle('active', t.dataset.filter === state.logFilter);
-    show($('#view-stock'), state.view === 'stock');
-    show($('#view-logs'), state.view === 'logs');
-    show($('#view-bin'), state.view === 'bin');
+    let screen = route.name;
+    let comp = null;
+    if (screen === 'component') {
+      comp = byId.get(route.id);
+      if (!comp || comp.binned_at) {
+        screen = 'home';
+        // Component was binned or deleted (maybe on another device): drop the stale link.
+        if (state.fresh) history.replaceState(null, '', location.pathname + location.search);
+      }
+    }
+    show($('#screen-home'), screen === 'home');
+    show($('#screen-component'), screen === 'component');
+    show($('#screen-bin'), screen === 'bin');
 
-    renderStock(active.filter((c) => matches(q, c.name)), active.length);
-    renderLogs(liveIssues.filter((i) => {
-      if (state.logFilter === 'active' && i.returned_on) return false;
-      if (state.logFilter === 'returned' && !i.returned_on) return false;
-      return matches(q, i.borrower_name, i.roll_number, byId.get(i.component_id)?.name);
-    }), byId, liveIssues.length);
-    renderBin(
-      binnedComponents.filter((c) => matches(q, c.name)),
-      binnedIssues.filter((i) => matches(q, i.borrower_name, i.roll_number, byId.get(i.component_id)?.name)),
-      byId,
-    );
+    if (screen === 'home') renderHome(active, byId);
+    if (screen === 'component') renderComponent(comp);
+    if (screen === 'bin') renderBin(byId);
+    if (!$('#modal-loan').classList.contains('hidden-section')) renderLoan();
 
-    // Datalist for the add form
-    const dl = $('#component-names');
-    dl.replaceChildren(...active.map((c) => el('option', { value: c.name })));
-
+    $('#component-names').replaceChildren(...active.map((c) => el('option', { value: c.name })));
+    const lenders = [...new Set(state.issues.map((i) => i.lent_by).filter(Boolean))].sort();
+    $('#lender-names').replaceChildren(...lenders.map((n) => el('option', { value: n })));
     $('#last-sync').textContent = state.lastSync ? `Updated ${fmtDateTime(state.lastSync)}` : '';
   }
 
-  function emptyMsg(node, shown, total, emptyText) {
-    node.textContent = total === 0 ? emptyText : 'Nothing matches your search.';
-    show(node, shown === 0);
+  function renderHome(active, byId) {
+    const q = state.search.trim().toLowerCase();
+    const rows = active.filter((c) => matches(q, c.name));
+    const out = active.reduce((s, c) => s + c.loaned_units, 0);
+    $('#home-summary').textContent = active.length ? `${active.length} in the list · ${plural(out, 'unit')} taken` : '';
+
+    $('#comp-list').replaceChildren(...rows.map((c) => el('li', {},
+      el('button', { class: 'row', onclick: () => go(`#c/${c.id}`) },
+        el('span', { class: 'row-main' }, el('span', { class: 'row-title', text: c.name })),
+        el('span', { class: `chip ${c.available_units > 0 ? 'chip-ok' : 'chip-none'}`, text: `${c.available_units} of ${c.total_units} in store` }),
+        chevron()))));
+    const empty = $('#comp-empty');
+    empty.textContent = active.length === 0 ? 'No components yet. Tap "+ Add component" to add the first one.' : `No component called "${state.search.trim()}".`;
+    show(empty, rows.length === 0);
+    show($('.hint-line', $('#screen-home')), rows.length > 0);
+
+    // Searching a person's name or roll number shows what they have borrowed.
+    const people = q ? state.issues.filter((i) => !i.binned_at && !byId.get(i.component_id)?.binned_at
+      && matches(q, i.borrower_name, i.roll_number, i.lent_by)) : [];
+    people.sort((a, b) => (!a.returned_on === !b.returned_on ? 0 : a.returned_on ? 1 : -1));
+    $('#people-list').replaceChildren(...people.map((i) => loanRow(i, byId, true)));
+    show($('#people-panel'), people.length > 0);
+    if (people.length && !rows.length) show(empty, false);
   }
 
-  /** Copies each column header onto its cells, used as the label in the stacked phone layout. */
-  function fillRows(tbody, rows) {
-    tbody.replaceChildren(...rows);
-    const heads = $$('thead th', tbody.closest('table')).map((th) => th.textContent.trim());
-    for (const tr of tbody.rows) for (const [i, td] of [...tr.cells].entries()) td.dataset.label = heads[i] || '';
-  }
-
-  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
-  const td = (cls, ...children) => el('td', { class: cls }, ...children);
-  const actions = (...buttons) => td('cell-actions write-only', el('div', { class: 'actions' }, ...buttons));
-  const btn = (cls, text, onclick, extra = {}) => el('button', { class: `act ${cls}`, text, onclick, ...extra });
-
-  function renderStock(rows, total) {
-    fillRows($('#stock-body'), rows.map((c) => el('tr', {},
-      td('cell-title cell-main', c.name),
-      td('text-slate-600 whitespace-nowrap num', fmtDate(c.date_added)),
-      td('text-right num', String(c.total_units)),
-      td('text-right', el('span', { class: `pill ${c.available_units > 0 ? 'pill-ok' : 'pill-none'}`, text: String(c.available_units) })),
-      td('text-right num', String(c.loaned_units)),
-      actions(
-        btn('act-issue', 'Issue', () => openIssue(c.id), { disabled: c.available_units < 1 }),
-        btn('act-bin', 'Move to bin', () => binComponent(c)),
-        btn('act-delete', 'Delete', () => deleteComponent(c), { title: 'Delete permanently' }),
-      ),
-    )));
-    emptyMsg($('#stock-empty'), rows.length, total, 'No components yet. Use "Add stock" to add the first one.');
-  }
-
-  function borrowerCell(i, cls = '') {
-    return td(cls, el('div', {},
-      el('div', { class: 'cell-main', text: i.borrower_name }),
-      el('div', { class: 'cell-sub num', text: i.roll_number })));
-  }
-  function componentCell(i, byId) {
+  function loanRow(i, byId, withComponent) {
     const c = byId.get(i.component_id);
-    return td('',
-      c ? c.name : 'Unknown component',
-      c?.binned_at ? el('span', { class: 'cell-sub', text: ' (in bin)' }) : null);
+    const out = !i.returned_on;
+    const sub = [
+      i.roll_number,
+      withComponent ? (c ? c.name : 'Unknown component') : null,
+      out ? `taken ${fmtDate(i.issued_on)}` : `returned ${fmtDate(i.returned_on)}`,
+    ].filter(Boolean).join(' · ');
+    return el('li', {},
+      el('button', { class: 'row', onclick: () => openLoan(i.id) },
+        el('span', { class: 'row-main' },
+          el('span', { class: 'row-title', text: i.borrower_name }),
+          el('span', { class: 'row-sub', text: sub })),
+        el('span', { class: `chip ${out ? 'chip-out' : 'chip-muted'}`, text: plural(i.units, 'unit') }),
+        chevron()));
   }
 
-  function renderLogs(rows, byId, total) {
-    fillRows($('#logs-body'), rows.map((i) => el('tr', {},
-      td('text-slate-600 whitespace-nowrap num', fmtDate(i.issued_on)),
-      borrowerCell(i),
-      componentCell(i, byId),
-      td('text-right num', String(i.units)),
-      td('whitespace-nowrap',
-        i.returned_on
-          ? el('span', { class: 'pill pill-returned', text: `Returned ${fmtDate(i.returned_on)}` })
-          : el('span', { class: 'pill pill-loan', text: 'On loan' })),
-      actions(
-        i.returned_on ? null : btn('act-return', 'Return', () => openReturn(i)),
-        btn('act-bin', 'Move to bin', () => binIssue(i, byId)),
-        btn('act-delete', 'Delete', () => deleteIssue(i, byId), { title: 'Delete permanently' }),
-      ),
-    )));
-    emptyMsg($('#logs-empty'), rows.length, total, 'No loans yet.');
+  function renderComponent(c) {
+    const byId = componentById();
+    $('#c-name').textContent = c.name;
+    $('#c-added').textContent = `In the list since ${fmtDate(c.date_added)}`;
+    $('#c-total').textContent = c.total_units;
+    $('#c-available').textContent = c.available_units;
+    $('#c-loaned').textContent = c.loaned_units;
+    $('#c-lend').disabled = c.available_units < 1;
+    show($('#c-none-left'), state.online && c.available_units < 1);
+
+    const loans = state.issues.filter((i) => i.component_id === c.id && !i.binned_at);
+    const out = loans.filter((i) => !i.returned_on);
+    const back = loans.filter((i) => i.returned_on)
+      .sort((a, b) => b.returned_on.localeCompare(a.returned_on) || b.id - a.id);
+    $('#c-out-count').textContent = out.length ? String(out.length) : '';
+    $('#c-ret-count').textContent = back.length ? String(back.length) : '';
+    $('#c-out-list').replaceChildren(...out.map((i) => loanRow(i, byId, false)));
+    $('#c-ret-list').replaceChildren(...back.map((i) => loanRow(i, byId, false)));
+    show($('#c-out-empty'), out.length === 0);
+    show($('#c-ret-empty'), back.length === 0);
+
+    const entries = state.stock.filter((s) => s.component_id === c.id);
+    $('#c-stock-list').replaceChildren(...entries.map((s) => el('li', { class: 'row row-static' },
+      el('span', { class: 'row-main' }, el('span', { class: 'row-sub text-base', text: `Added on ${fmtDate(s.added_on)}` })),
+      el('span', { class: 'chip chip-muted', text: `+${s.units}` }))));
+    if (!entries.length) {
+      $('#c-stock-list').replaceChildren(el('li', { class: 'row row-static' },
+        el('span', { class: 'row-sub', text: `${plural(c.total_units, 'unit')} in total` })));
+    }
   }
 
   // Must match the interval in purge_bin() (migration 0004).
   const BIN_RETENTION_DAYS = 60;
-  function binnedCell(iso) {
+  function purgeNote(iso) {
     const purge = new Date(new Date(iso).getTime() + BIN_RETENTION_DAYS * 86400000);
-    const at = `${String(purge.getDate()).padStart(2, '0')} ${MONTHS[purge.getMonth()]} ${purge.getFullYear()}`;
-    return td('whitespace-nowrap', el('div', {},
-      el('div', { class: 'num', text: fmtDateTime(iso) }),
-      el('div', { class: 'cell-sub', text: `Deleted on ${at}` })));
+    return `deleted for good on ${String(purge.getDate()).padStart(2, '0')} ${MONTHS[purge.getMonth()]} ${purge.getFullYear()}`;
+  }
+  const actBtn = (cls, text, onclick) => el('button', { class: `act ${cls}`, text, onclick });
+
+  function renderBin(byId) {
+    const comps = state.components.filter((c) => c.binned_at);
+    const loans = state.issues.filter((i) => i.binned_at);
+    $('#bin-comp-list').replaceChildren(...comps.map((c) => el('li', { class: 'row row-static' },
+      el('span', { class: 'row-main' },
+        el('span', { class: 'row-title', text: c.name }),
+        el('span', { class: 'row-sub', text: `${plural(c.total_units, 'unit')} · ${purgeNote(c.binned_at)}` })),
+      el('span', { class: 'actions write-only' },
+        actBtn('act-restore', 'Put back', (e) => restore('component', c.id, c.name, e.currentTarget)),
+        actBtn('act-delete', 'Delete', () => deleteComponent(c))))));
+    show($('#bin-comp-empty'), comps.length === 0);
+
+    $('#bin-loan-list').replaceChildren(...loans.map((i) => {
+      const c = byId.get(i.component_id);
+      return el('li', { class: 'row row-static' },
+        el('span', { class: 'row-main' },
+          el('span', { class: 'row-title', text: `${i.borrower_name} · ${i.units} × ${c ? c.name : 'component'}` }),
+          el('span', { class: 'row-sub', text: `${i.roll_number} · taken ${fmtDate(i.issued_on)} · ${purgeNote(i.binned_at)}` })),
+        el('span', { class: 'actions write-only' },
+          actBtn('act-restore', 'Put back', (e) => restore('issue', i.id, `${i.borrower_name}'s loan`, e.currentTarget)),
+          actBtn('act-delete', 'Delete', () => deleteIssue(i, byId))));
+    }));
+    show($('#bin-loan-empty'), loans.length === 0);
   }
 
-  function renderBin(comps, issues, byId) {
-    fillRows($('#bin-components-body'), comps.map((c) => el('tr', {},
-      td('cell-title cell-main', c.name),
-      td('text-right num', String(c.total_units)),
-      binnedCell(c.binned_at),
-      actions(
-        btn('act-restore', 'Restore', (e) => restore('component', c.id, c.name, e.currentTarget)),
-        btn('act-delete', 'Delete', () => deleteComponent(c), { title: 'Delete permanently' }),
-      ),
-    )));
-    show($('#bin-components-empty'), comps.length === 0);
+  // ─── One loan (details sheet) ───
+  let loanId = null;
+  function openLoan(id) {
+    loanId = id;
+    renderLoan();
+    openModal('modal-loan');
+  }
+  function renderLoan() {
+    const i = state.issues.find((x) => x.id === loanId && !x.binned_at);
+    if (!i) { closeModal('modal-loan'); return; }
+    const c = state.components.find((x) => x.id === i.component_id);
+    const out = !i.returned_on;
+    const days = daysSince(out ? i.issued_on : i.returned_on);
+    const rows = [
+      ['Component', c ? c.name : 'Unknown component'],
+      ['How many', plural(i.units, 'unit')],
+      ['Taken by', i.borrower_name],
+      ['Roll number', i.roll_number],
+      ['Given by', i.lent_by || 'Not recorded'],
+      ['Date taken', fmtDate(i.issued_on)],
+      ['Status', out
+        ? el('span', { class: 'chip chip-out', text: days === 0 ? 'Still out · taken today' : `Still out · ${plural(days, 'day')}` })
+        : el('span', { class: 'chip chip-muted', text: `Returned ${fmtDate(i.returned_on)}` })],
+    ];
+    $('#loan-details').replaceChildren(...rows.flatMap(([k, v]) => [
+      el('dt', { text: k }),
+      el('dd', { class: k === 'Roll number' ? 'num' : '' }, v),
+    ]));
+    show($('#loan-return'), out);
+  }
+  const currentLoan = () => state.issues.find((x) => x.id === loanId);
+  $('#loan-return').addEventListener('click', () => {
+    const i = currentLoan(); if (!i) return;
+    closeModal('modal-loan'); openReturn(i);
+  });
+  $('#loan-bin').addEventListener('click', () => {
+    const i = currentLoan(); if (!i) return;
+    closeModal('modal-loan'); binIssue(i, componentById());
+  });
+  $('#loan-delete').addEventListener('click', () => {
+    const i = currentLoan(); if (!i) return;
+    closeModal('modal-loan'); deleteIssue(i, componentById());
+  });
 
-    fillRows($('#bin-issues-body'), issues.map((i) => el('tr', {},
-      td('text-slate-600 whitespace-nowrap num', fmtDate(i.issued_on)),
-      borrowerCell(i),
-      componentCell(i, byId),
-      td('text-right num', String(i.units)),
-      binnedCell(i.binned_at),
-      actions(
-        btn('act-restore', 'Restore', (e) => restore('issue', i.id, `${i.borrower_name}'s record`, e.currentTarget)),
-        btn('act-delete', 'Delete', () => deleteIssue(i, byId), { title: 'Delete permanently' }),
-      ),
-    )));
-    show($('#bin-issues-empty'), issues.length === 0);
-  }
-
-  // ─────────────────────────── View controls ───────────────────────────
-  for (const t of $$('.view-tab')) {
-    t.addEventListener('click', () => { state.view = t.dataset.view; writePref(VIEW_KEY, state.view); render(); });
-  }
-  for (const t of $$('.filter-tab')) {
-    t.addEventListener('click', () => { state.logFilter = t.dataset.filter; render(); });
-  }
+  // ─── Search ───
   let searchTimer;
   $('#search').addEventListener('input', (e) => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => { state.search = e.target.value; render(); }, 120);
   });
-  if (!['stock', 'logs', 'bin'].includes(state.view)) state.view = 'stock';
-
   // ─────────────────────────── Modals ───────────────────────────
   let lastFocus = null;
   function openModal(id) {
@@ -489,22 +576,22 @@
     show(p, !!msg);
   }
 
-  /** Runs a write. Disables the button, shows errors, refreshes data on success. */
+  /** Runs a write. Disables the button, shows errors, refreshes data on success. Returns the response, or null on failure. */
   async function mutate(button, fn, { form, success } = {}) {
     if (!state.online) { toast("You're offline. Changes are turned off until the connection is back.", 'error'); return false; }
     const label = button?.textContent;
     if (button) { button.disabled = true; button.textContent = 'Saving…'; }
     if (form) formError(form, '');
     try {
-      const { error } = await fn();
-      if (error) throw error;
+      const res = await fn();
+      if (res.error) throw res.error;
       if (success) toast(success);
       await load();
-      return true;
+      return res;
     } catch (e) {
       const msg = errMsg(e);
       if (form) formError(form, msg); else toast(msg, 'error');
-      return false;
+      return null;
     } finally {
       if (button) { button.disabled = false; button.textContent = label; }
     }
@@ -545,21 +632,32 @@
     return null;
   }
 
-  // ─── New entry ───
+  // ─── Add a component / add more of one ───
   let addRequestId = null;
-  $('#open-add').addEventListener('click', () => {
+  let addingTo = null; // component id for "Add more", null for a new component
+  function openAdd(c) {
     const f = $('#form-add');
-    f.reset(); formError(f, ''); addDate.reset(); updateAddHint();
-    addRequestId = crypto.randomUUID();
+    f.reset(); formError(f, ''); addDate.reset();
+    addingTo = c ? c.id : null;
+    $('#modal-add-title').textContent = c ? `Add more ${c.name}` : 'Add component';
+    $('button[type=submit]', f).textContent = 'Add';
+    show($('#add-name-block'), !c);
+    $('#add-name').value = c ? c.name : '';
+    updateAddHint();
+    addRequestId = newRequestId();
     openModal('modal-add');
-  });
+  }
+  $('#open-add').addEventListener('click', () => openAdd(null));
+  $('#c-add').addEventListener('click', () => { const c = currentComponent(); if (c) openAdd(c); });
+
   function updateAddHint() {
     const name = $('#add-name').value.trim().replace(/\s+/g, ' ').toLowerCase();
-    const existing = state.components.find((c) => c.name.toLowerCase() === name);
+    const existing = state.components.find((c) => c.name.toLowerCase() === name && !c.binned_at)
+      || state.components.find((c) => c.name.toLowerCase() === name);
     $('#add-name-hint').textContent = !name ? '' : existing
       ? existing.binned_at
-        ? `"${existing.name}" is in the bin. Restore it from the Bin instead.`
-        : `Adds to the existing "${existing.name}" (${existing.total_units} now).`
+        ? `"${existing.name}" is in the bin. Put it back from the Bin instead.`
+        : `Already in the list. This adds to "${existing.name}" (${existing.total_units} now).`
       : 'New component.';
   }
   $('#add-name').addEventListener('input', updateAddHint);
@@ -571,81 +669,72 @@
     const units = Number($('#add-units').value);
     const date = addDate.value();
     if (!name) return formError(f, 'Component name is required.');
-    if (!Number.isInteger(units) || units < 1) return formError(f, 'Units must be a whole number of at least 1.');
-    if (units > 100000) return formError(f, 'Units must be 100000 or less.');
-    const dErr = checkDate(date, 'Date added'); if (dErr) return formError(f, dErr);
+    if (!Number.isInteger(units) || units < 1) return formError(f, 'Enter a whole number of at least 1.');
+    if (units > 100000) return formError(f, 'That is too many. Enter 100000 or less.');
+    const dErr = checkDate(date, 'Date'); if (dErr) return formError(f, dErr);
 
     const existing = state.components.find((c) => !c.binned_at && c.name.toLowerCase() === name.toLowerCase());
-    const ok = await mutate($('button[type=submit]', f),
+    const res = await mutate($('button[type=submit]', f),
       () => sb.rpc('add_stock', { p_name: name, p_units: units, p_added_on: date, p_request_id: addRequestId }),
       { form: f, success: `Added ${units} × ${existing ? existing.name : name}` });
-    if (ok) { addRequestId = null; closeModal('modal-add'); }
+    if (!res) return;
+    addRequestId = null;
+    closeModal('modal-add');
+    if (!addingTo && res.data) go(`#c/${res.data}`); // show the component that was just added
   });
 
-  // ─── Issue ───
+  // ─── Lend ───
+  const LENDER_KEY = 'robostore-lender';
   let issueRequestId = null;
-  function fillIssueSelect(preselect) {
-    const sel = $('#issue-component');
-    const avail = state.components.filter((c) => !c.binned_at && c.available_units > 0);
-    const prev = preselect ?? Number(sel.value);
-    sel.replaceChildren(
-      el('option', { value: '', text: avail.length ? 'Select a component…' : 'Nothing available' }),
-      ...avail.map((c) => el('option', { value: c.id, text: `${c.name} (${c.available_units} available)` })),
-    );
-    if (avail.some((c) => c.id === prev)) sel.value = String(prev);
-    show($('#issue-none'), avail.length === 0);
-    updateIssueUnits();
-  }
-  function updateIssueUnits() {
-    const c = state.components.find((x) => x.id === Number($('#issue-component').value));
-    const u = $('#issue-units');
-    u.max = c ? c.available_units : '';
-    $('#issue-units-hint').textContent = c ? `${c.available_units} available` : '';
-  }
-  function openIssue(componentId) {
+  let lendingId = null;
+  function openIssue(c) {
+    if (!c) return;
     const f = $('#form-issue');
     f.reset(); formError(f, ''); issueDate.reset();
+    lendingId = c.id;
+    $('#modal-issue-title').textContent = `Lend ${c.name}`;
+    $('#issue-units').max = c.available_units;
+    $('#issue-units-hint').textContent = `${c.available_units} in store`;
     $('#issue-roll-hint').textContent = '';
+    $('#issue-lender').value = readPref(LENDER_KEY, '');
     delete f.dataset.rollConfirmed;
-    fillIssueSelect(componentId);
-    issueRequestId = crypto.randomUUID();
+    issueRequestId = newRequestId();
     openModal('modal-issue');
-    if (componentId) setTimeout(() => $('#issue-units').focus(), 40);
   }
-  $('#open-issue').addEventListener('click', () => openIssue());
-  $('#issue-component').addEventListener('change', updateIssueUnits);
+  $('#c-lend').addEventListener('click', () => openIssue(currentComponent()));
   $('#issue-roll').addEventListener('input', () => { delete $('#form-issue').dataset.rollConfirmed; $('#issue-roll-hint').textContent = ''; });
 
   const ROLL_RE = /^\d{3}[A-Z]{3}\d{3}$/;
   $('#form-issue').addEventListener('submit', async (e) => {
     e.preventDefault();
     const f = e.currentTarget;
-    const componentId = Number($('#issue-component').value);
-    const c = state.components.find((x) => x.id === componentId);
+    const c = state.components.find((x) => x.id === lendingId && !x.binned_at);
     const units = Number($('#issue-units').value);
     const name = $('#issue-name').value.trim().replace(/\s+/g, ' ');
     const roll = $('#issue-roll').value.replace(/\s+/g, '').toUpperCase();
+    const lender = $('#issue-lender').value.trim().replace(/\s+/g, ' ');
     const date = issueDate.value();
 
-    if (!c) return formError(f, 'Choose a component.');
-    if (!Number.isInteger(units) || units < 1) return formError(f, 'Units must be a whole number of at least 1.');
-    if (units > c.available_units) return formError(f, `Only ${c.available_units} unit(s) of "${c.name}" available.`);
-    if (!name) return formError(f, "Borrower's full name is required.");
-    if (!roll) return formError(f, "Borrower's roll number is required.");
-    const dErr = checkDate(date, 'Issue date'); if (dErr) return formError(f, dErr);
+    if (!c) return formError(f, 'This component is no longer in the list.');
+    if (!Number.isInteger(units) || units < 1) return formError(f, 'Enter a whole number of at least 1.');
+    if (units > c.available_units) return formError(f, `Only ${c.available_units} in store.`);
+    if (!name) return formError(f, 'Enter the full name of the person taking it.');
+    if (!roll) return formError(f, 'Enter their roll number.');
+    if (!lender) return formError(f, 'Enter your name in "Given by".');
+    const dErr = checkDate(date, 'Date'); if (dErr) return formError(f, dErr);
     if (!ROLL_RE.test(roll) && !f.dataset.rollConfirmed) {
-      $('#issue-roll-hint').textContent = `"${roll}" doesn't look like a roll number (e.g. 080BEI013). Press "Issue" again to save it anyway.`;
+      $('#issue-roll-hint').textContent = `"${roll}" doesn't look like a roll number (e.g. 080BEI013). Press "Lend" again to save it anyway.`;
       f.dataset.rollConfirmed = '1';
       return;
     }
 
-    const ok = await mutate($('button[type=submit]', f),
+    const res = await mutate($('button[type=submit]', f),
       () => sb.rpc('issue_component', {
-        p_component_id: componentId, p_units: units, p_borrower_name: name,
-        p_roll_number: roll, p_issued_on: date, p_request_id: issueRequestId,
+        p_component_id: c.id, p_units: units, p_borrower_name: name,
+        p_roll_number: roll, p_issued_on: date, p_request_id: issueRequestId, p_lent_by: lender,
       }),
-      { form: f, success: `Issued ${units} × ${c.name} to ${name}` });
-    if (ok) { issueRequestId = null; closeModal('modal-issue'); }
+      { form: f, success: `Lent ${units} × ${c.name} to ${name}` });
+    if (res) { writePref(LENDER_KEY, lender); issueRequestId = null; closeModal('modal-issue'); }
   });
 
   // ─── Return ───
@@ -656,9 +745,9 @@
     const f = $('#form-return');
     formError(f, ''); returnDate.reset(); returnDate.setMin(issue.issued_on);
     $('#return-summary').replaceChildren(
-      el('strong', { text: issue.borrower_name }), ` (${issue.roll_number}) is returning `,
+      el('strong', { text: issue.borrower_name }), ` (${issue.roll_number}) is giving back `,
       el('strong', { text: `${issue.units} × ${c ? c.name : 'component'}` }),
-      `, issued on ${fmtDate(issue.issued_on)}.`);
+      `, taken on ${fmtDate(issue.issued_on)}.`);
     openModal('modal-return');
   }
   $('#form-return').addEventListener('submit', async (e) => {
@@ -666,12 +755,11 @@
     const f = e.currentTarget;
     const date = returnDate.value();
     const dErr = checkDate(date, 'Return date', returning.issued_on); if (dErr) return formError(f, dErr);
-    const ok = await mutate($('button[type=submit]', f),
+    const res = await mutate($('button[type=submit]', f),
       () => sb.rpc('return_issue', { p_issue_id: returning.id, p_returned_on: date }),
-      { form: f, success: `Marked returned: ${returning.borrower_name}` });
-    if (ok) closeModal('modal-return');
+      { form: f, success: `Returned: ${returning.borrower_name}` });
+    if (res) closeModal('modal-return');
   });
-
   // ─── Confirm dialog ───
   function confirmDialog({ title, body, ok, danger }) {
     return new Promise((resolve) => {
@@ -703,7 +791,7 @@
     }
     if (!await confirmDialog({
       title: 'Move to bin?',
-      body: [`"${c.name}" (${plural(c.total_units, 'unit')}) will be hidden from the stock list. You can restore it from the Bin within 60 days.`],
+      body: [`"${c.name}" (${plural(c.total_units, 'unit')}) will be taken off the list. You can put it back from the Bin within 60 days.`],
       ok: 'Move to bin',
     })) return;
     await mutate(null, () => sb.rpc('move_to_bin', { p_kind: 'component', p_id: c.id }), { success: `Moved "${c.name}" to the bin` });
@@ -714,16 +802,19 @@
     if (!await confirmDialog({
       title: 'Move this loan to the bin?',
       body: [
-        `${i.borrower_name}'s loan (${i.units} × ${c ? c.name : 'component'}, ${fmtDate(i.issued_on)}) will be hidden. You can restore it from the Bin within 60 days.`,
-        i.returned_on ? '' : "It hasn't been returned yet. Binning it puts the units back in stock.",
+        `${i.borrower_name}'s loan (${i.units} × ${c ? c.name : 'component'}, ${fmtDate(i.issued_on)}) will be hidden. You can put it back from the Bin within 60 days.`,
+        i.returned_on ? '' : "It hasn't been returned yet. Binning it counts the units as back in the store.",
       ].filter(Boolean),
       ok: 'Move to bin',
     })) return;
     await mutate(null, () => sb.rpc('move_to_bin', { p_kind: 'issue', p_id: i.id }), { success: 'Loan moved to the bin' });
   }
 
+  $('#c-bin').addEventListener('click', () => { const c = currentComponent(); if (c) binComponent(c); });
+  $('#c-delete').addEventListener('click', () => { const c = currentComponent(); if (c) deleteComponent(c); });
+
   async function restore(kind, id, label, button) {
-    await mutate(button, () => sb.rpc('restore_from_bin', { p_kind: kind, p_id: id }), { success: `Restored ${label}` });
+    await mutate(button, () => sb.rpc('restore_from_bin', { p_kind: kind, p_id: id }), { success: `Put back ${label}` });
   }
 
   async function deleteComponent(c) {
@@ -750,7 +841,7 @@
       title: 'Delete this loan permanently?',
       body: [
         `${i.borrower_name} (${i.roll_number}): ${i.units} × ${c ? c.name : 'component'}, issued ${fmtDate(i.issued_on)}.`,
-        i.returned_on || i.binned_at ? '' : "It hasn't been returned yet. Deleting it puts the units back in stock.",
+        i.returned_on || i.binned_at ? '' : "It hasn't been returned yet. Deleting it counts the units as back in the store.",
         "This can't be undone from the site.",
       ].filter(Boolean),
       ok: 'Delete permanently', danger: true,
@@ -787,7 +878,7 @@
     const stamp = todayStr();
     const byId = componentById();
     if (kind === 'json') {
-      const payload = { exported_at: new Date().toISOString(), components: state.components, issues: state.issues };
+      const payload = { exported_at: new Date().toISOString(), components: state.components, issues: state.issues, stock_entries: state.stock };
       download(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }), `robostore-${stamp}.json`);
       return;
     }
@@ -799,7 +890,7 @@
       }));
       const log = state.issues.filter((i) => !i.binned_at).map((i) => ({
         'Issued on': i.issued_on, Borrower: i.borrower_name, 'Roll number': i.roll_number,
-        Component: byId.get(i.component_id)?.name || '', Units: i.units,
+        Component: byId.get(i.component_id)?.name || '', Units: i.units, 'Given by': i.lent_by || '',
         Status: i.returned_on ? 'Returned' : 'On loan', 'Returned on': i.returned_on || '',
       }));
       const bin = [
@@ -816,7 +907,7 @@
         X.utils.book_append_sheet(wb, ws, name);
       };
       add(stock, 'Stock', ['Component', 'Date added', 'Total', 'Available', 'On loan']);
-      add(log, 'Loans', ['Issued on', 'Borrower', 'Roll number', 'Component', 'Units', 'Status', 'Returned on']);
+      add(log, 'Loans', ['Issued on', 'Borrower', 'Roll number', 'Component', 'Units', 'Given by', 'Status', 'Returned on']);
       add(bin, 'Bin', ['Type', 'Detail', 'Units', 'Moved to bin']);
       X.writeFile(wb, `robostore-${stamp}.xlsx`);
     } catch (e) {

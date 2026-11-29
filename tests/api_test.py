@@ -203,16 +203,27 @@ def main():
         call("DELETE", f"/auth/v1/admin/users/{sid}", key=SECRET)
 
 
+# LIKE pattern for test names. "_" is a LIKE wildcard, so it must be escaped,
+# otherwise real names such as "... (Testing)" would match.
+PREFIX_LIKE = PREFIX.replace("_", "\\_") + "%"
+
+
 def cleanup():
+    # Only ever touches rows of components named "__test__ …" (and their own
+    # stock/loan audit entries). Real data and its audit history are never matched.
     psql(f"""
       begin;
+      create temp table test_ids on commit drop as
+        select id from public.components where name like '{PREFIX_LIKE}';
       update public.issues set returned_on = issued_on
-        where component_id in (select id from public.components where name like '{PREFIX}%') and returned_on is null;
-      delete from public.components where name ilike '{PREFIX}%';
+        where component_id in (select id from test_ids) and returned_on is null;
+      delete from public.components where id in (select id from test_ids);
       alter table public.audit_log disable trigger audit_log_no_update;
-      delete from public.audit_log where coalesce(old_row, new_row)::text ilike '%{PREFIX.strip()}%'
-         or coalesce(old_row, new_row)::text ilike '%stranger-%'
-         or (table_name in ('issues','stock_entries') and coalesce(old_row, new_row)->>'component_id' not in (select id::text from public.components));
+      delete from public.audit_log
+       where (table_name = 'components' and coalesce(old_row, new_row)->>'name' like '{PREFIX_LIKE}')
+          or (table_name in ('issues', 'stock_entries')
+              and coalesce(old_row, new_row)->>'component_id' in (select id::text from test_ids))
+          or coalesce(old_row, new_row)::text like '%stranger-%@robostore.invalid%';
       alter table public.audit_log enable trigger audit_log_no_update;
       commit;""")
 
@@ -227,6 +238,6 @@ if __name__ == "__main__":
         main()
     finally:
         cleanup()
-        left = psql(f"select count(*) from public.components where name ilike '{PREFIX}%'")
+        left = psql(f"select count(*) from public.components where name like '{PREFIX_LIKE}'")
         print(f"\n{passed} passed, {failed} failed  (leftover test rows: {left})")
     sys.exit(1 if failed else 0)
